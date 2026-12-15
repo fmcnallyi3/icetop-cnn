@@ -44,10 +44,64 @@ def r_ilog(m: np.ndarray[int | float]):
 #
 ########################################################################################################################
 
+_TWIN_CHECKED: set[str] = set()
+
+
+def check_twins(simdata_folder_path: str) -> None:
+    '''Refuses a dataset whose converted rows are not all distinct.
+
+    sim-converter drops exact payload twins and records one digest per written
+    row in _twin_digests.npy, so the row count must equal the census length.
+    A dataset converted before that guard has no census: warn, or raise when
+    DEDUPE_STRICT is set.
+    '''
+
+    if simdata_folder_path in _TWIN_CHECKED:
+        return
+
+    # Same real file listed twice (a symlinked mirror, or a set built by linking
+    # one dataset in twice). Cheap stat check, needs no census: this is the exact
+    # shape that produced the 2.0x mix build.
+    icetop_path = os.path.join(simdata_folder_path, 'icetop')
+    inodes = {}
+    for f in glob(os.path.join(icetop_path, 'icetop_*.npy')):
+        st = os.stat(f)
+        key = (st.st_dev, st.st_ino)
+        assert key not in inodes, (
+            f'{simdata_folder_path}: {os.path.basename(f)} and '
+            f'{os.path.basename(inodes[key])} are the same file. '
+            'The dataset links one file twice, so every event in it is doubled.')
+        inodes[key] = f
+
+    census_path = os.path.join(simdata_folder_path, '_twin_digests.npy')
+    if not os.path.exists(census_path):
+        msg = (f'{simdata_folder_path}: no duplicate census (_twin_digests.npy). '
+               'Converted before the dedupe guard, or converted with -o param.')
+        # Unverifiable is not the same as clean. Refuse by default; the escape
+        # hatch exists only for reading pre-guard sets on purpose.
+        if not os.environ.get('DEDUPE_ALLOW_UNCENSUSED'):
+            raise Exception(msg + ' Re-convert with --overwrite.')
+        print('WARNING: ' + msg)
+        _TWIN_CHECKED.add(simdata_folder_path)
+        return
+
+    rows = sum(np.load(f, mmap_mode='r').shape[0] for f in glob(os.path.join(icetop_path, 'icetop_*.npy')))
+    census = len(np.load(census_path))
+    assert rows == census, (
+        f'{simdata_folder_path}: {rows} converted rows but {census} distinct payloads. '
+        'Duplicate events are on disk. Re-convert with --overwrite.')
+
+    # Only a dataset that passed is remembered. Marking it up front would let a
+    # retry after a caught failure skip the check entirely.
+    _TWIN_CHECKED.add(simdata_folder_path)
+
+
 def files(simdata_folder_path: str, data: str, composition: str = 'pf', test: bool = False) -> list[str]:
     '''Loads subset of desired data from given folder path based on composition.'''
 
     simdata_data_path = os.path.join(simdata_folder_path, data)
+    if data == 'icetop':
+        check_twins(simdata_folder_path)
 
     # Ensure that a directory is actually found
     assert os.path.exists(simdata_data_path), f'Could not find simulation data folder: {simdata_data_path}'
@@ -88,10 +142,8 @@ def load_detector_array(filepaths: list[str]) -> np.ndarray:
 
     detector_array = np.empty((num_events,) + detector_shape, dtype=np.float32) # Pre-allocate
 
-    # Replace the garbage pre-allocated data with detector data in-place.
-    # Chunked copy - a full np.load() materializes the float64 file (~2x the
-    # float32 result) and blew up 16 GB kernels on snow2018 batches. 100k-event chunks
-    # cap peak at ~1.3 GB over the final array; upgrade to fewer, larger chunks if slow.
+    # Replace the pre-allocated data in place, 100k events at a time.
+    # A full np.load() holds the float64 file whole and OOMs 16 GB kernels.
     start_idx = 0
     for filepath in filepaths:
         composition_data = np.load(filepath, mmap_mode='r')
@@ -174,10 +226,9 @@ def get_event_parameters(simdata_folder_path: str, composition: str = 'pf', test
     # Prepare event parameter files/data
     event_files = files(simdata_folder_path, 'event_parameters', composition=composition, test=test)
 
-    # Pickled-object files unpickle at ~20 s/4M events regardless of load
-    # strategy; the only real win is not unpickling. First call writes the merged
-    # per-key arrays to plain .npy (fast, mmap-able); later calls mmap them. Cache
-    # dir is keyed by an md5 of source names+sizes, so reconversion invalidates it.
+    # Unpickling costs the same however it is done, so cache the merged arrays
+    # as plain .npy and mmap them on later calls. The name hashes source names
+    # and sizes, so a reconversion drops the cache.
     import hashlib
     tag = hashlib.md5('|'.join(f'{os.path.basename(f)}:{os.path.getsize(f)}' for f in event_files).encode()).hexdigest()[:12]
     cache_dir = os.path.join(simdata_folder_path, 'event_parameters', f'_merged_{composition}_{tag}')

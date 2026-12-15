@@ -12,8 +12,8 @@ icerec/V05-01-06
 """
 
 import argparse
+import hashlib
 import math
-from pathlib import Path
 
 import numpy as np
 
@@ -55,6 +55,28 @@ def get_omkey(om):
     return '%02i%02i' % (om.string, om.om)
 
 
+# One digest per event payload, per job. Two rows with the same detector payload
+# are the same shower whatever the run/event ID says; a reused ID with a
+# different payload is a different event and is kept.
+_SEEN = set()
+_DROPPED = [0]
+
+
+def payload_key(data):
+    '''Digest of the HLC/SLC charge and time maps, or None when all are empty.'''
+    h = hashlib.blake2b(digest_size=8)
+    empty = True
+    for pair in data:
+        for d in pair:
+            for om in sorted(d):
+                v = d[om]
+                h.update(om.encode())
+                h.update(np.float32(v if math.isfinite(v) else float('nan')).tobytes())
+            if d:
+                empty = False
+    return None if empty else h.digest()
+
+
 # Find the maximum charge pulse for a particular DOM that does not have a NaN or inf value associated with it
 def find_max_q(om, pulses):
     max_q, max_idx = float('-inf'), None
@@ -85,8 +107,6 @@ class extraction(icetray.I3ConditionalModule):
         self.AddParameter('laputop_dir',     'direction of laputop fit', None)
         self.AddParameter('small_dir',       'direction of laputop small fit', None)
 
-        """ CODE GOES HERE """
-
         # Cuts
         self.AddParameter('passed_STA5',     'whether the event passes the STA5 filter', None)
         self.AddParameter('uncontained_cut', 'whether the event passes the uncontained cut', None)
@@ -109,8 +129,6 @@ class extraction(icetray.I3ConditionalModule):
         self.plane_dir       = self.GetParameter('plane_dir')
         self.laputop_dir     = self.GetParameter('laputop_dir')
         self.small_dir       = self.GetParameter('small_dir')
-
-        """ CODE GOES HERE """
 
         # Cuts
         self.passed_STA5     = self.GetParameter('passed_STA5')
@@ -178,6 +196,19 @@ class extraction(icetray.I3ConditionalModule):
                 data_pair[0][omstr] = pulse.charge
                 data_pair[1][omstr] = pulse.time
 
+        key = payload_key(data)
+        if key is None:
+            # No usable payload: every pulse had a non-finite charge or time. Fall
+            # back to the event ID so a repeated frame still drops. 0 such events in
+            # 22,897 sampled across 2012/2013/2014/2018.
+            hdr = frame['I3EventHeader']
+            key = 'id:%06i_%06i' % (hdr.run_id, hdr.event_id)
+        if key in _SEEN:
+            _DROPPED[0] += 1
+            self.PushFrame(frame)
+            return
+        _SEEN.add(key)
+
         atts = [[self.charge_HLC, self.time_HLC], [self.charge_SLC, self.time_SLC]]
         for att_pair, data_pair in zip(atts, data):
             for att, val in zip(att_pair, data_pair):
@@ -216,8 +247,6 @@ class extraction(icetray.I3ConditionalModule):
                 small_reco = [smallFit.dir.theta, smallFit.dir.phi]
         self.laputop_dir.append(lap_reco)
         self.small_dir.append(small_reco)
-
-        """ CODE GOES HERE """
 
         # Data/Quality cuts
         if sta5 is not None:
@@ -273,9 +302,6 @@ if __name__ == "__main__":
     kwargs = ['position', 'gain', # Detector parameters
               'charge_HLC', 'charge_SLC', 'time_HLC', 'time_SLC', # DOM data
               'file_info', 'energy', 'comp', 'dir', 'plane_dir', 'laputop_dir', 'small_dir', # Event info
-
-              # Code goes here #
-
               'passed_STA5', 'uncontained_cut', 'quality_cut'] # Cuts
     data = {k:[] for k in kwargs}
 
@@ -285,4 +311,6 @@ if __name__ == "__main__":
     tray.AddModule(extraction, **data)
     tray.Execute()
 
+    if _DROPPED[0]:
+        print(f'dropped {_DROPPED[0]} duplicate event(s) within this job')
     np.save(args.out, data)

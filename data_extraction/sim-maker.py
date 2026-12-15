@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
 
-import sys
 import argparse
 import os
 import getpass
 from glob import glob
-import subprocess
 import shlex
-import stat, random
+import random
 from pathlib import Path
 
 from pysubmit import pysubmit
@@ -16,6 +14,28 @@ def simset_of(path):
     # simset dir: '12360_v1' in the regular trees, bare '20144' in NewL3_MC
     return next((pt.split('_')[0] for pt in reversed(Path(path).parent.parts)
                  if pt.split('_')[0].isdigit()), None)
+
+def dedupe_files(files):
+    '''One entry per real file, by inode.
+
+    rglob over a mirror tree (symlinked dirs) or a root holding two copies of a
+    production lists the same shower twice, and the extractor writes every frame
+    it reads: that is how an output came out exactly 2.0x. Symlinked dirs are not
+    caught by is_symlink(), which is only true for the link itself.
+    '''
+    seen, out = set(), []
+    for f in files:
+        st = os.stat(f)
+        key = (st.st_dev, st.st_ino)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(f)
+    if len(out) != len(files):
+        print(f'Dropped {len(files) - len(out)} duplicate input paths '
+              f'(same file listed twice): {len(files)} -> {len(out)}')
+    return out
+
 
 def main(args):
     gcd_path = Path(args.gcd_path.lstrip()) if args.gcd_path else None
@@ -28,8 +48,6 @@ def main(args):
     
     #Path to extractor
     exe = f'/home/{getpass.getuser()}/icetop-cnn/data_extraction/sim-extractor.py'
-    #Path to data 
-    l3sim = '/data/ana/CosmicRay/IceTop_level3/sim/IC86.2012'
 
     comp = {'proton': [12360], 'helium': [12630], 'oxygen': [12631], 'iron': [12362], 'all': [12360, 12630, 12631, 12362]}
     c = comp[args.composition]    
@@ -51,8 +69,7 @@ def main(args):
         if not files:
             print(f'No extractable .i3 files under {file_path}; skipping.')
             return
-        if not(".i3" in str(files[0])):
-            files = files[1:]
+        files = dedupe_files(files)
 
         # Group by simset dir, chunk each group; jobs = ceil(files_in_simset/n).
         by_simset = {}
@@ -65,6 +82,12 @@ def main(args):
         batch_list = []
         for group in by_simset.values():
             batch_list += [[str(x) for x in group[i:i+args.n]] for i in range(0, len(group), args.n)]
+
+        # Every file goes to exactly one batch: no gaps, no repeats.
+        _flat = [x for b in batch_list for x in b]
+        assert len(_flat) == len(set(_flat)) == len(files), (
+            f'batch list is not a partition of the input: {len(_flat)} slots, '
+            f'{len(set(_flat))} unique, {len(files)} files')
 
         for i, batch in enumerate(batch_list):
             # per-batch GCD: files in one batch can still span energy-bin dirs of
@@ -111,7 +134,7 @@ def main(args):
 
             exelines = f'{batch_exe} -g {shlex.quote(gcd)} --file-list {shlex.quote(str(manifest_file))} -o {shlex.quote(out_file)}'
             
-            pysubmit(exelines, outdir=f'./condor', test=args.test,
+            pysubmit(exelines, outdir='./condor', test=args.test,
                       sublines=['request_memory = 12 GB'])
 
             if args.test:
@@ -126,8 +149,8 @@ if __name__ == "__main__":
         default='proton', choices=['proton','helium','oxygen','iron','all'],
         help='Composition you want to run over')
     p.add_argument('-n', '--n', dest='n', type=int,
-        default=1000,
-        help='Number of files to run per batch')
+        default=5000,
+        help='Number of files to run per batch (sim-wrapper passes EVENTS_PER_BATCH/55)')
     p.add_argument('-o', '--out', dest='out_dir', type=str,
         default=f'/data/user/{getpass.getuser()}/sim',
         help='Output directory')

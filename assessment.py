@@ -5,6 +5,7 @@
 import getpass
 import os
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 try:
@@ -23,6 +24,11 @@ comp_conversion = {'p':1, 'h':4, 'o':16, 'f':56}
 SIF_PATH = '/data/user/fmcnally/icetop-cnn/tf.sif'
 _DATA_DIR = os.getenv('ICETOP_CNN_DATA_DIR') or f'/data/user/{getpass.getuser()}/icetop-cnn'
 
+# One model at four threads runs 11.3k events/s, sixteen at one thread each
+# run 31.2k. Inference dominates, so the pass sizes itself to the core count.
+_CORES = len(os.sched_getaffinity(0))
+
+
 
 def _is_fresh(target_path, source_path):
     return os.path.exists(target_path) and (
@@ -40,11 +46,20 @@ def ensure_h5(models_folder_path, model_name):
         return h5_path
     if not os.path.exists(keras_path):
         raise FileNotFoundError(f'Missing model weights: neither {h5_path} nor {keras_path} exists.')
-    if not os.path.exists('/usr/bin/apptainer'):
-        raise RuntimeError(
-            f'Missing or stale .h5 ({h5_path}) and /usr/bin/apptainer is unavailable '
-            f'to convert {keras_path}. Prebuild .h5/.onnx on cobalt first.'
-        )
+    # Two eras of .keras live in this folder: keras 2 (written by tf.sif) and
+    # keras 3 (written by this venv). Each loader rejects the other, so try the
+    # local one first and fall back to the container.
+    try:
+        import tensorflow as tf
+        model = tf.keras.models.load_model(keras_path, compile=False)
+        model.save(h5_path)
+        return h5_path
+    except Exception as local_err:
+        if not os.path.exists('/usr/bin/apptainer'):
+            raise RuntimeError(
+                f'Cannot convert {keras_path}: {type(local_err).__name__} locally and '
+                f'/usr/bin/apptainer is unavailable. Prebuild .h5/.onnx on cobalt first.'
+            ) from local_err
     code = 'import tensorflow as tf; m = tf.keras.models.load_model(%r); m.save(%r)' % (keras_path, h5_path)
     subprocess.run(['/usr/bin/apptainer', 'exec', '--bind', '/data/user', SIF_PATH, 'python3', '-c', code], check=True)
     return h5_path
@@ -95,12 +110,14 @@ def _ensure_onnx(models_folder_path, model_name):
     return onnx
 
 
-def _ort_session(models_folder_path, model_name):
+def _ort_session(models_folder_path, model_name, threads=None):
     import onnxruntime as ort
     opts = ort.SessionOptions()
     # The default is the host core count, which thrashes these small batches:
     # 60.8 s vs 7.0 s for the same work on a 64-core node.
-    opts.intra_op_num_threads = max(1, min(4, len(os.sched_getaffinity(0))))
+    if threads is None:
+        threads = max(1, min(4, _CORES))
+    opts.intra_op_num_threads = max(1, int(threads))
     opts.inter_op_num_threads = 1
     # Arenas hold ~3.5 GB of freed scratch across 8 sessions; turning them off
     # costs no measurable speed and keeps the notebook kernel under its cap.
@@ -109,10 +126,10 @@ def _ort_session(models_folder_path, model_name):
                                 providers=['CPUExecutionProvider'])
 
 
-def _load_model(models_folder_path, model_name):
+def _load_model(models_folder_path, model_name, threads=None):
     '''Loads an onnxruntime session, else a keras model. One session is ~13 MB.'''
     try:
-        return _ort_session(models_folder_path, model_name)
+        return _ort_session(models_folder_path, model_name, threads)
     except Exception as err:
         if getattr(err, '_from_ensure_h5', False):
             raise
@@ -165,7 +182,17 @@ def _model_cut(ep, prep):
     cut = get_training_assessment_cut(ep, 'assessment', prep)
     nuclei = (prep.get('assessment_nuclei')
               or list(dict.fromkeys(prep.get('training_nuclei', 'phof'))))
-    return np.isin(ep['comp'], [comp_conversion[n] for n in nuclei]) * cut
+    weights = np.array(sorted({comp_conversion[n] for n in nuclei}), dtype=np.int64)
+    comp = ep['comp']
+    # A four-entry lookup beats np.isin, which sorts and builds a set per call.
+    # Any value outside the table falls back, so an unexpected weight still works.
+    if comp.size and int(comp.max()) < 256:
+        lut = np.zeros(256, dtype=bool)
+        lut[weights] = True
+        mask = lut[comp]
+    else:
+        mask = np.isin(comp, weights)
+    return mask & cut
 
 
 def _reco_input(ep, prep):
@@ -187,6 +214,59 @@ _CUT_ONLY_KEYS = {'seed', 'simdata', 'training_nuclei', 'assessment_nuclei'}
 def _prep_key(prep):
     '''Identifies the prepared arrays a prep produces, ignoring seed and source.'''
     return repr(sorted((k, v) for k, v in prep.items() if k not in _CUT_ONLY_KEYS))
+
+
+def _split_paths(reconstructions_folder_path, dataset, prep):
+    '''Cache paths for one dataset and one cut variant. The cut depends on the
+    seeded split, sta5 and the reco NaN mask, so those are the whole key.'''
+    tag = f'sta5{int(bool(prep.get("sta5")))}_reco{prep.get("reco") or "none"}'
+    base = os.path.join(reconstructions_folder_path, '_splits', f'{dataset}__assess_{tag}')
+    return base + '.npy', base + '.idx.npy'
+
+
+def _assessment_split(dataset_path, dataset, prep, ep, reconstructions_folder_path,
+                     base_cut=None):
+    '''Gathers the events the assessment cut keeps into one file, once per dataset
+    and cut variant. Every later pass reads 10% of the bytes instead of all of them.
+
+    The cut is a pure function of the seed, the row count and event_parameters, so
+    the rows can be collected before any model is loaded. Returns (rows_path, idx)
+    where idx holds the global row numbers, or None when caching is not possible.
+    '''
+    if not reconstructions_folder_path or not ep:
+        return None
+    rows_path, idx_path = _split_paths(reconstructions_folder_path, dataset, prep)
+    cut = base_cut if base_cut is not None else get_training_assessment_cut(ep, 'assessment', prep)
+    n_keep = int(cut.sum())
+
+    idx = np.load(idx_path) if os.path.exists(idx_path) else None
+    stale = idx is None or len(idx) != n_keep or not os.path.exists(rows_path)
+    if stale:
+        os.makedirs(os.path.dirname(rows_path), exist_ok=True)
+        print(f'Building the assessment split for {dataset} '
+              f'({n_keep} of {len(cut)} events)...', flush=True)
+        out, pos, n = None, 0, 0
+        for bf in files(dataset_path, 'icetop', composition='phof'):
+            with open(bf, 'rb') as fh:
+                ver = np.lib.format.read_magic(fh)
+                shape, _, dtype = np.lib.format._read_array_header(fh, ver)
+            if out is None:
+                out = np.lib.format.open_memmap(rows_path, mode='w+', dtype=dtype,
+                                                shape=(n_keep,) + shape[1:])
+            for s0, slab in iter_slabs(bf, 100_000, dtype=None):
+                keep = cut[n + s0:n + s0 + len(slab)]
+                if keep.any():
+                    k = slab[keep]
+                    out[pos:pos + len(k)] = k
+                    pos += len(k)
+            n += shape[0]
+        assert pos == n_keep, f'Split build mismatch: wrote {pos} of {n_keep} rows'
+        if out is not None:
+            out.flush()
+            del out
+        idx = np.flatnonzero(cut)
+        np.save(idx_path, idx)
+    return rows_path, idx
 
 
 def predict(models_folder_path, model_parameters, model_name, dataset, model=None):
@@ -245,12 +325,15 @@ def model_weights_exist(models_folder_path, model_name):
     return False
 
 
-def _predict_group(dataset_path, dataset, prep, group, models_folder_path, ep=None):
+def _predict_group(dataset_path, dataset, prep, group, models_folder_path, ep=None,
+                   reconstructions_folder_path=None, base_cut=None,
+                   workers=None, threads=None):
     '''Streams one dataset once and runs every model in the group on the same slabs.
 
     group is a list of (model_name, model_cut). Returns {model_name: recon} with each
     recon shaped (n, 1), matching the cache format. N models cost one read of the
     dataset instead of N reads, and models sharing an identical cut reuse sliced slabs.
+    When a split cache is available the read is already narrowed to the cut events.
     '''
     batch_files = files(dataset_path, 'icetop', composition='phof')
     infill_files = files(dataset_path, 'infill', composition='phof') if prep['infill'] else None
@@ -259,42 +342,70 @@ def _predict_group(dataset_path, dataset, prep, group, models_folder_path, ep=No
         if ep is None:
             ep = get_event_parameters(dataset_path, composition='phof')
         reco_arr = _reco_input(ep, prep)
-    models = {model_name: _load_model(models_folder_path, model_name) for model_name, _ in group}
+    # Size the pass to the cores: many single-threaded sessions beat one wide
+    # session, because a single model cannot fill the node.
+    if workers is None:
+        workers = max(1, min(len(group), _CORES))
+    if threads is None:
+        threads = max(1, _CORES // workers)
+    models = {model_name: _load_model(models_folder_path, model_name, threads)
+              for model_name, _ in group}
     out = {model_name: [] for model_name, _ in group}
 
-    print(f'Predicting {len(group)} model(s) on {dataset}: {len(batch_files)} files...')
-    n = 0
-    for i, bf in enumerate(batch_files):
-        with open(bf, 'rb') as fh:
-            ver = np.lib.format.read_magic(fh)
-            shape, _, _ = np.lib.format._read_array_header(fh, ver)
-            total = shape[0]
-        infill_slabs = iter_slabs(infill_files[i], 100_000) if infill_files is not None else None
-        for s0, icetop_slab in iter_slabs(bf, 100_000):
-            d = {'icetop': icetop_slab}
-            if infill_slabs is not None:
-                _, infill_slab = next(infill_slabs)
-                d['infill'] = infill_slab
-            d = data_prep(d, prep)
-            m = len(d['icetop'])
-            sliced_cache = {}
-            for model_name, cut in group:
-                cut_id = id(cut)
-                if cut_id not in sliced_cache:
-                    scut = cut[n + s0:n + s0 + m]
-                    if not scut.any():
-                        sliced_cache[cut_id] = None
-                    else:
-                        inputs = [v[scut] for v in d.values()]
-                        if reco_arr is not None:
-                            inputs.append(reco_arr[n + s0:n + s0 + m][scut])
-                        sliced_cache[cut_id] = inputs
-                inputs = sliced_cache[cut_id]
-                if inputs is None:
-                    continue
-                out[model_name].append(_run_model(models[model_name], inputs))
-        print(f'  [{dataset}] file {i+1}/{len(batch_files)} done', flush=True)
-        n += total
+    # Infill is not in the split cache, so an infill prep keeps streaming the source.
+    split = _assessment_split(dataset_path, dataset, prep, ep, reconstructions_folder_path,
+                              base_cut=base_cut) if infill_files is None else None
+
+    def slabs():
+        '''Yields (prepped data, global row numbers) for this dataset.'''
+        if split is not None:
+            rows_path, idx = split
+            for s0, slab in iter_slabs(rows_path, 100_000):
+                yield data_prep({'icetop': slab}, prep), idx[s0:s0 + len(slab)]
+            return
+        n = 0
+        for i, bf in enumerate(batch_files):
+            with open(bf, 'rb') as fh:
+                ver = np.lib.format.read_magic(fh)
+                shape, _, _ = np.lib.format._read_array_header(fh, ver)
+                total = shape[0]
+            infill_slabs = iter_slabs(infill_files[i], 100_000) if infill_files is not None else None
+            for s0, icetop_slab in iter_slabs(bf, 100_000):
+                d = {'icetop': icetop_slab}
+                if infill_slabs is not None:
+                    _, infill_slab = next(infill_slabs)
+                    d['infill'] = infill_slab
+                yield data_prep(d, prep), np.arange(n + s0, n + s0 + len(icetop_slab))
+            n += total
+
+    print(f'Predicting {len(group)} model(s) on {dataset} '
+          f'({workers} at a time, {threads} thread(s) each): '
+          f'{"cached split" if split is not None else f"{len(batch_files)} files"}...')
+
+    def one(model_name, cut, d, gidx, reco_gidx):
+        '''Slice one model's events out of a slab and run it. Runs in a worker.'''
+        scut = cut[gidx]
+        if not scut.any():
+            return None
+        inputs = [v[scut] for v in d.values()]
+        if reco_gidx is not None:
+            inputs.append(reco_gidx[scut])
+        return _run_model(models[model_name], inputs)
+
+    pool = ThreadPoolExecutor(max_workers=workers)
+    try:
+        for d, gidx in slabs():
+            reco_gidx = reco_arr[gidx] if reco_arr is not None else None
+            # Every model in the group is independent, and ORT releases the GIL
+            # for the whole run() call, so threads give real parallelism here.
+            futures = [(model_name, pool.submit(one, model_name, cut, d, gidx, reco_gidx))
+                       for model_name, cut in group]
+            for model_name, future in futures:
+                res = future.result()
+                if res is not None:
+                    out[model_name].append(res)
+    finally:
+        pool.shutdown()
 
     # One row per cut event, same alignment check as the single-model path.
     for model_name, model_cut in group:
@@ -342,30 +453,51 @@ def assess_models(model_parameters, DATASETS, eps, models_folder_path, reconstru
             cuts[(model_name, dataset)] = model_cut
 
             # Cached cross prediction, else the training-time reconstruction, else predict.
+            # A cached file whose length disagrees with the current cut was written
+            # against different data (a rebuilt dataset), so it is a miss, not a
+            # misalignment: re-predict instead of asserting.
+            want = int(np.sum(model_cut))
             cache = os.path.join(reconstructions_folder_path, '%s__%s.npy' % (model_name, dataset))
             own = model_prep.get('simdata', '')
             own_file = os.path.join(reconstructions_folder_path, model_name + '.npy')
-            if os.path.exists(cache):
-                reconstruction = np.load(cache)
-            elif (os.path.basename(own.rstrip('/')) == dataset or own == dataset) and os.path.exists(own_file):
-                reconstruction = np.load(own_file)
-            else:
+            candidates = [cache]
+            if os.path.basename(own.rstrip('/')) == dataset or own == dataset:
+                candidates.append(own_file)
+            reconstruction = None
+            for candidate_path in candidates:
+                if not os.path.exists(candidate_path):
+                    continue
+                # mmap touches only the header. A stale cache then costs one open
+                # instead of a full read, and a good one is realised on the spot.
+                candidate = np.load(candidate_path, mmap_mode='r')
+                if candidate.shape[0] == want:
+                    reconstruction = np.array(candidate)
+                    break
+                print('WARNING: stale reconstruction %s (%i rows, cut needs %i); '
+                      're-predicting %s on %s.'
+                      % (os.path.basename(candidate_path), candidate.shape[0], want,
+                         model_name, dataset))
+            if reconstruction is None:
                 # Same preparation means the same slabs, so batch these models into
                 # one pass. Seeds change the cut only, not the prepared data.
                 groups.setdefault(_prep_key(model_prep), []).append((model_name, model_cut))
                 continue
-            assert len(reconstruction) == np.sum(model_cut), \
-                'Reconstruction/event misalignment: %s on %s' % (model_name, dataset)
-            reconstructions[(model_name, dataset)] = reconstruction.flatten()
+            # want == np.sum(model_cut) was already enforced by the lookup.
+            reconstructions[(model_name, dataset)] = reconstruction.ravel()
 
         # One streaming pass per distinct prep, all of its models sharing the slabs.
         for cut_key, group in groups.items():
             prep = model_parameters[group[0][0]]
-            fresh = _predict_group(dataset_path, dataset, prep, group, models_folder_path, ep=ep)
+            # The split builder needs the cut before the nuclei filter, so reuse
+            # the one already built for the widest nuclei set in this group.
+            base_cut = get_training_assessment_cut(ep, 'assessment', prep)
+            fresh = _predict_group(dataset_path, dataset, prep, group, models_folder_path, ep=ep,
+                                   reconstructions_folder_path=reconstructions_folder_path,
+                                   base_cut=base_cut)
             for model_name, _ in group:
                 cache = os.path.join(reconstructions_folder_path, '%s__%s.npy' % (model_name, dataset))
                 np.save(cache, fresh[model_name])
-                reconstructions[(model_name, dataset)] = fresh[model_name].flatten()
+                reconstructions[(model_name, dataset)] = fresh[model_name].ravel()
 
     # Keep the model-outer order the notebooks iterate when printing stats.
     order = [(m, d) for m in model_parameters for d in DATASETS]

@@ -29,6 +29,16 @@ ICETOP_CNN_DATA_DIR = os.getenv('ICETOP_CNN_DATA_DIR') or f'/data/user/{os.envir
 ICETOP_CNN_SCRATCH_DIR = os.getenv('ICETOP_CNN_SCRATCH_DIR') or f'/scratch/{getpass.getuser()}/icetop-cnn'
 LOGS_DIR = os.path.join(ICETOP_CNN_SCRATCH_DIR, 'condor', 'logs')
 
+def request_gb(n_events):
+    '''Returns (peak_gb, request_gb) for a dataset with n_events rows.
+
+    Two bands cover the measured peaks (2.4-9.8 GB over 1.1M-7.8M events).
+    The request goes to the next 4 GB slot.
+    '''
+    peak_gb = max(4.4 if n_events < 3e6 else 9.8, 2.5 + n_events * 800 / 1e9)
+    return peak_gb, max(8, int((peak_gb + 3.99) // 4 * 4))
+
+
 def main(args):
     '''Submission script for training models on the cluster'''
 
@@ -227,11 +237,9 @@ if __name__ == '__main__':
 
     assert os.path.exists(args.simdata), f'Simdata folder not found: {args.simdata}'
 
-    # Rough cost estimate from dataset size. Constants derived from the
-    # snow2012/2015/2018 runs (see memory notes): detector arrays are float64
-    # 8-channel raw (~6.4 kB/event), data_prep merges to float32 4-channel
-    # (~1.6 kB/event kept in RAM), plus ~5 GB TF/model/dataloader overhead.
-    # Epoch time measured 1-2 min on GTX 1080-class GPUs for 6M events.
+    # Size memory from measured condor_history peaks. Peaks run 2.4-9.8 GB
+    # over 1.1M-7.8M events, so two bands cover the range. Stay under 16 GB:
+    # only 2 pool slots have 16 GB, and 218 have 12 GB.
     if not all(c in 'phof' for c in args.composition):
         p.error('Unrecognized composition dataset combination requested')
     args.composition = ''.join(sorted(args.composition, key=lambda c: list('phof').index(c)))
@@ -248,13 +256,12 @@ if __name__ == '__main__':
 
     _icetop_files = utils.files(args.simdata, 'icetop', composition=args.composition, test=args.test)
     _n_events = sum(_npy_row_count(f) for f in _icetop_files)
-    _ram_gb = _n_events * 800 / 1e9 + 5  # fp16 cache
-    _slots = max(8, int((_ram_gb + 7) // 4 * 4))
+    _peak_gb, _slots = request_gb(_n_events)
     if _slots > 20:
-        print(f'NOTE: estimated RAM {_ram_gb:.0f} GB exceeds the largest slot (20 GB).')
+        print(f'NOTE: estimated peak RAM {_peak_gb:.0f} GB exceeds the largest slot (20 GB).')
         print('      Trainer preps per file and gathers per batch; it will still run,')
         print('      but condor may kill it. Consider trimming the dataset or splitting.')
-    print(f'Estimate: ~{_n_events/1e6:.1f}M events -> ~{_ram_gb:.0f} GB RAM (requesting {_slots} GB)')
+    print(f'Estimate: ~{_n_events/1e6:.1f}M events -> ~{_peak_gb:.1f} GB peak (requesting {_slots} GB)')
     _epochs = args.epochs or 100
     _secs_per_epoch = 60 * (1 + _n_events / 6e6)   # ~1 min at 6M, scales ~linearly
     print(f'          ~{_secs_per_epoch/60:.0f} min/epoch x up to {_epochs} epochs')

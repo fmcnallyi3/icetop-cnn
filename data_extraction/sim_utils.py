@@ -1,5 +1,4 @@
 from collections import defaultdict
-from sys import version_info
 
 import numpy as np
 
@@ -9,11 +8,7 @@ def load_data(f, infill=False):
     single_keys = ['gain', 'position'] # Keys not tied to events
 
     # Concatenate all information tied to events
-    if version_info.major == 3:
-        d_i = np.load(f, allow_pickle=True)
-    else:
-        d_i = np.load(f)
-
+    d_i = np.load(f, allow_pickle=True)
     d_i = d_i.item()
     for key in d_i.keys():
         if key not in single_keys:

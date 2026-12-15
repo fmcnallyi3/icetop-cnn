@@ -14,3 +14,10 @@ tutorial/.ipynb_checkpoints/
 *.pyc
 
 *.so*
+
+# Only main's architectures are tracked. Experimental files stay local.
+architectures/*.py
+!architectures/adamw5.py
+!architectures/baseline.py
+!architectures/hybrid0.py
+!architectures/mini0.py

@@ -370,11 +370,12 @@ def train_model(model, training_dataset, validation_dataset):
             ),
         ]
     )
-    tf.keras.models.save_model(
-        model,
-        os.path.join(ICETOP_CNN_DATA_DIR, 'models', args.model_name, f'{args.model_name}.keras'),
-        save_format='keras'
-    )
+    models_dir = os.path.join(ICETOP_CNN_DATA_DIR, 'models', args.model_name)
+    tf.keras.models.save_model(model, os.path.join(models_dir, f'{args.model_name}.keras'), save_format='keras')
+    # The notebook venv's keras 3 cannot read this container's keras 2 .keras
+    # (keras.src.engine.functional), and apptainer is not on the hub nodes.
+    # Saving .h5 here is the only place the conversion can happen for free.
+    tf.keras.models.save_model(model, os.path.join(models_dir, f'{args.model_name}.h5'))
     return model
 
 
@@ -408,7 +409,12 @@ def assess_model(model: tf.keras.Model):
     loss_grapher_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'loss_grapher.py')
     if not os.path.exists(loss_grapher_path):
         loss_grapher_path = os.path.join(ICETOP_CNN_DIR, 'loss_grapher.py')
-    subprocess.run([sys.executable, loss_grapher_path, args.model_name], check=True)
+    # The container has no matplotlib, so this cannot run there. Weights and
+    # reconstructions are already saved; a missing PNG must not fail the job.
+    try:
+        subprocess.run([sys.executable, loss_grapher_path, args.model_name], check=True)
+    except (subprocess.CalledProcessError, OSError) as err:
+        print(f'WARNING: loss graph failed, weights and recons are saved: {err}')
 
 
 if __name__ == '__main__':

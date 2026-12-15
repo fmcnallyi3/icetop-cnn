@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 import sys
 import os
-from glob import glob
 import getpass
 import json
 import argparse
@@ -10,18 +9,7 @@ import math
 import random
 import re
 from pathlib import Path
-import sys as _sys
-_sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-
-"""
-TO DO:
-    -Clean up outputs, specfically order the outputs in ascending order first (should be easy?)
-        -Also when getting the version clear out uneccessary folders (like rootfiles and stuff)
-        -This also means make the outputs more consistent (ex: EVERY listing has a endl afterwards)
-    -Add in the whole pass-parameter methods to sim-maker.py and sim-converter.py (Definitely important)
-    -Add more comments
-    -Make the code cleaner
-"""
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 def updatePath(currPath, newArg):
     return(os.path.join(currPath, newArg))
@@ -104,48 +92,6 @@ def getComposition(path):
     alias = {"proton": "p", "helium": "He", "oxygen": "O", "iron": "Fe"}
     return([alias.get(pv.lower(), pv) for pv in picked])
 
-#Gets the simulation set(s). Each simset may nest a version level; versions
-#are chosen per simset (multi-select works there too). Returns [path, name] pairs.
-def getSimSet(path):
-    allSims = sorted(os.listdir(path))
-    picked = []
-
-    # 'a' at any version prompt means: stop asking, take every version of every
-    # remaining simset too (one 'a' covers the whole level instead of N prompts).
-    sims = pickMulti("simulation sets", allSims)
-    for wantedSim in sims:
-        newPath = updatePath(path, wantedSim)
-        newPathContents = sorted(os.listdir(newPath))
-        if(".i3" in newPathContents[0]):
-            picked.append([newPath, wantedSim])
-            continue
-        for ver in pickMulti(f"versions of {wantedSim}", newPathContents):
-            picked.append([updatePath(newPath, ver), wantedSim])
-    return picked
-            
-
-#Gets the path to the GCD file
-def getGCD(path, sim):
-    allGCD = os.listdir(path)
-
-    #If the simulation set needs any parsing, it's done here
-    if("_" in sim):
-        sim = sim[0:sim.find("_")]
-
-    #Gets the GCD file
-    for GCD in allGCD:
-        if(sim in GCD):
-            return(updatePath(path, GCD))
-
-    # Newer productions (IC86.2018+) have a single year-wide GeoCalib file instead
-    # of per-simset Level3_<simset>_GCD files; use it when it is the only choice.
-    geo = [g for g in allGCD if g.endswith(".i3.gz")]
-    if(len(geo) == 1):
-        return(updatePath(path, geo[0]))
-
-    #Needs better error handling, but this should NEVER occur
-    return("error uh oh LOL")
-
 def defineOutput():
     folderName = input("Extraction folder? (Will be located in /data/user/<yourlogin>/sim/<yourfolder>) ")
     out_dir = Path(f"/data/user/{getpass.getuser()}/icetop-cnn/sim/{folderName}")
@@ -158,19 +104,18 @@ def defineOutput():
             out_dir = Path(f"/data/user/{getpass.getuser()}/icetop-cnn/sim/{new_folder}")
     return out_dir
     
-# Converter sizing, calibrated 2026-11-26: one raw npy peaks at ~17.8 kB/event
-# RSS (measured 19.3 GB for 1,086,241 events from a 1.97 GB file). Rounded to
-# 20 kB for headroom. sim-maker caps a batch at -n 20000 i3 files, and a batch
-# yields at least 55 events per file (1.09M events in 20000 files = 54.3), so
-# peak RAM depends on the batch, not on dataset size.
+# Converter memory: one raw npy peaks near 18 kB/event (19.3 GB for 1.09M
+# events), rounded to 20 kB. Peak RAM tracks the batch, not the set size, so
+# the batch is capped in events at 275k (~5.5 GB, fits 8 GB).
 CONVERT_KB_PER_EVENT = 20
 EVENTS_PER_I3 = 55
-BATCH_FILES = 20000
+EVENTS_PER_BATCH = 275_000
+BATCH_FILES = max(1, EVENTS_PER_BATCH // EVENTS_PER_I3)  # 5000 i3 files per batch
 
 def convert_mem_gb(n_files):
     events = min(n_files or BATCH_FILES, BATCH_FILES) * EVENTS_PER_I3
     gb = events * CONVERT_KB_PER_EVENT / 1e6  # kB -> GB
-    return max(12, math.ceil(gb / 4) * 4)
+    return max(4, math.ceil(gb / 4) * 4)
 
 def converter_python():
     # Condor jobs get no login env; the converter needs the venv numpy, and the
@@ -276,7 +221,7 @@ def main(args):
                     continue
                 cmd = [f"/home/{getpass.getuser()}/icetop-cnn/data_extraction/sim-maker.py",
                        "-g", gcd_file, "-i", updatePath(year_path, simset),
-                       "-o", str(outPath), "-n", "20000"]
+                       "-o", str(outPath), "-n", str(BATCH_FILES)]
                 prim = primaries.get(meta.get('primary'))
                 if(prim):
                     cmd += ["-c", prim]
@@ -312,7 +257,6 @@ def main(args):
             try:
                 for year in getYear(data_path):
                     year_path = updatePath(data_path, year)
-                    gcd_base = updatePath(year_path, "GCD")
 
                     for model in getInteractionModel(year_path):
                         model_path = updatePath(year_path, model)
@@ -327,7 +271,7 @@ def main(args):
                             # so ~5000 files per condor job actually happens
                             # (724 tiny jobs -> ~8 per year-comp pair).
                             cmd = [f"/home/{getpass.getuser()}/icetop-cnn/data_extraction/sim-maker.py",
-                                   "-i", updatePath(model_path, comp), "-o", str(outPath), "-n", "20000"]
+                                   "-i", updatePath(model_path, comp), "-o", str(outPath), "-n", str(BATCH_FILES)]
                             if(comp in compFlags):
                                 cmd += ["-c", compFlags[comp]]
                             plan.append(cmd)

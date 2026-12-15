@@ -49,7 +49,8 @@ def _labelled_artists(fig):
     for ax in fig.axes:
         # mpl 3.11: errorbar labels live on the ErrorbarContainer, its Line2D
         # children are '_nolegend_'. Containers first, then stray labeled lines.
-        for a in list(ax.containers) + list(ax.lines) + list(ax.patches):
+        for a in (list(ax.containers) + list(ax.lines) + list(ax.patches)
+                  + list(ax.collections)):
             lab = a.get_label()
             if lab and not lab.startswith('_'):
                 groups.setdefault(lab, []).append(a)
@@ -60,6 +61,24 @@ def unique_handles(fig):
     # One artist per label, first wins. fig.legend over multi-axes repeats each
     # label without this.
     return [group[0] for group in _labelled_artists(fig).values()]
+
+
+def legend(fig, **kwargs):
+    '''Draws the shared legend below the axes, widening the figure to fit it.
+
+    The layout engine cannot fix a legend that is wider than its figure, and
+    with one entry per model x dataset the legend is easily 34 inches wide.
+    Measure it and set the figure width from that.
+    '''
+    handles = unique_handles(fig)
+    leg = fig.legend(handles=handles, loc='outside lower center', **kwargs)
+    fig.canvas.draw()
+    need = leg.get_window_extent().width / fig.dpi
+    width, height = fig.get_size_inches()
+    if need > width:
+        fig.set_size_inches(need, height)
+        fig.canvas.draw()
+    return leg
 
 
 def _split_label(label):
@@ -95,6 +114,7 @@ def _detach_auto_display(fig):
 # Panels built while deferring waits here until show_all() runs.
 _defer = False
 _pending = []
+_bottom = []
 
 
 def defer(enable=True):
@@ -107,14 +127,58 @@ def defer(enable=True):
     _defer = enable
 
 
+def _display_target(fig):
+    # An ipympl figure's canvas is the widget; a static figure displays itself.
+    try:
+        import ipywidgets as widgets
+        if isinstance(fig.canvas, widgets.Widget):
+            return fig.canvas
+    except ImportError:
+        pass
+    return fig
+
+
+def defer_fig(fig, bottom=False, collapsed=False, title='Figure'):
+    '''Queue a figure for show_all(), with no control panel.
+
+    Use this for figures that have no labelled artists to toggle (e.g. the 2D
+    histograms). bottom=True puts the figure after every regular panel, so it
+    lands at the very end of the notebook regardless of which cell built it.
+    collapsed=True wraps the canvas in an Accordion, closed until the user
+    opens it, so a very large panel does not render during the run.'''
+    target = _display_target(fig)
+    if collapsed:
+        try:
+            import ipywidgets as widgets
+        except ImportError:
+            pass
+        else:
+            if isinstance(target, widgets.Widget):
+                panel = widgets.Accordion(children=[target])
+                panel.set_title(0, title)
+                panel.selected_index = None
+                target = panel
+    if not _defer:
+        from IPython.display import display
+        display(target)
+        return fig
+    _detach_auto_display(fig)
+    (_bottom if bottom else _pending).append(target)
+    # None, not fig: a notebook cell whose last expression is the figure would
+    # auto-display it inline, defeating the deferral.
+    return None
+
+
 def show_all():
     '''Display every panel built since the last show_all().'''
     from IPython.display import display
     while _pending:
         display(_pending.pop(0))
+    while _bottom:
+        display(_bottom.pop(0))
 
 
-def make_interactive(fig):
+def make_interactive(fig, collapsed=False, title='Figure'):
     '''Adds show/hide controls under a figure.
 
     One button per model (a column) and per dataset (a row), all on at the
@@ -200,7 +264,31 @@ def make_interactive(fig):
     if is_widget:
         _detach_auto_display(fig)
     if _defer:
+        if collapsed:
+            # Closed accordion: the panel sits at the end of the notebook but
+            # costs no scroll until the user opens it.
+            panel = widgets.Accordion(children=[panel])
+            panel.set_title(0, title)
+            panel.selected_index = None
         _pending.append(panel)
-    else:
-        display(panel)
+        # None, not fig, so the cell does not also render the figure inline.
+        return None
+    display(panel)
     return fig
+
+
+if __name__ == '__main__':
+    # Self-check: a legend wider than its figure must widen the figure.
+    import matplotlib
+    matplotlib.use('Agg')
+    fig, ax = plt.subplots(figsize=(4, 3))
+    for i in range(49):
+        ax.plot([0, 1], [i, i], label='snow2012_2015_2018_a_comp [2012_2015_2018_snow] %d' % i)
+    ax.scatter([0.5], [0.5], label='proton')
+    leg = legend(fig, ncols=7)
+    assert len(leg.legend_handles) == 50, 'scatter label lost: %d handles' % len(leg.legend_handles)
+    fig.canvas.draw()
+    need = leg.get_window_extent().width / fig.dpi
+    width = fig.get_size_inches()[0]
+    assert width >= need, 'legend %.1f in wider than figure %.1f in' % (need, width)
+    print('legend %.1f in fits figure %.1f in' % (need, width))
