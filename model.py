@@ -21,6 +21,8 @@ def get_compiled_model(input_shapes, model_name, model_design, prep, predictions
     if not os.path.exists(arch_path):
         arch_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), f"{model_design}.py")
     spec = importlib.util.spec_from_file_location(model_design, arch_path)
+    arch = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(arch)
 
     # Load desired model architecture
     outputs = arch.get_architecture(inputs, prep)
