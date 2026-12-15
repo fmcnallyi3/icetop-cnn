@@ -216,5 +216,7 @@ For an introduction to machine learning, be sure to check out the folder labeled
 
 The IceTop-CNN Wiki is a great place to start. It contains guides to using Github, common errors, the Masters Thesis, and many other pieces of information that are quite useful. Check out the [Wiki](https://github.com/fmcnallyi3/icetop-cnn/wiki/)!
 
+For using the data-extraction pipeline, view the dedicated [Extraction Guide](data_extraction/EXTRACTION_GUIDE.md)
+
 For help on getting started with the project, see our [User Guide](https://github.com/fmcnallyi3/icetop-cnn/wiki/User-Guide).
 
