@@ -3,10 +3,9 @@
 
 import importlib.util
 import os
+import config as cg
 
 import tensorflow as tf
-
-import config as cg
 
 def get_compiled_model(input_shapes, model_name, model_design, prep, predictions):
     
@@ -14,7 +13,7 @@ def get_compiled_model(input_shapes, model_name, model_design, prep, predictions
     input_shapes = {input_name: shape if shape else (1,) for input_name, shape in input_shapes.items()}
 
     # Create dictionary of input tensors
-    inputs = {input_name: tf.keras.layers.Input(shape=shape) for input_name, shape in input_shapes.items()}
+    inputs = {input_name: tf.keras.layers.Input(shape=shape, name=input_name) for input_name, shape in input_shapes.items()}
 
     # Import desired model architecture (check repo path, then condor sandbox CWD)
     icetop_dir = os.getenv("ICETOP_CNN_DIR") or os.path.dirname(os.path.abspath(__file__))
@@ -22,8 +21,6 @@ def get_compiled_model(input_shapes, model_name, model_design, prep, predictions
     if not os.path.exists(arch_path):
         arch_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), f"{model_design}.py")
     spec = importlib.util.spec_from_file_location(model_design, arch_path)
-    arch = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(arch)
 
     # Load desired model architecture
     outputs = arch.get_architecture(inputs, prep)
@@ -31,16 +28,29 @@ def get_compiled_model(input_shapes, model_name, model_design, prep, predictions
     # Create model
     model = tf.keras.models.Model(
         inputs=inputs,
-        outputs=[output for output in outputs if output._keras_history[0].name.split('/')[0] in predictions],
+        outputs=[outputs[name] for name in outputs if name in predictions],
         name=model_name
     )
+
     loss_functions = {
         'comp': tf.keras.losses.CategoricalCrossentropy(),
-        'energy': tf.keras.losses.Huber()
+        'energy': tf.keras.losses.Huber(),
+        'zenith': tf.keras.losses.Huber(),
+        'azimuth': tf.keras.losses.Huber(),
+        'y_over_x': tf.keras.losses.Huber(),
+        'x_dir': tf.keras.losses.Huber(),
+        'y_dir': tf.keras.losses.Huber(),
+        'z_dir': tf.keras.losses.Huber()
     }
     metrics = {
         'comp': [tf.keras.metrics.CategoricalAccuracy()],
-        'energy': [None]
+        'energy': [None],
+        'zenith': [None],
+        'azimuth': [None],
+        'y_over_x': [None],
+        'x_dir': [None],
+        'y_dir': [None],
+        'z_dir': [None]
     }
     model.compile( # Compile model
         optimizer=tf.keras.optimizers.Adam(learning_rate=cg.INITIAL_LR),
@@ -48,4 +58,5 @@ def get_compiled_model(input_shapes, model_name, model_design, prep, predictions
         metrics={prediction: metrics[prediction] for prediction in predictions}
     )
     model.summary()
+
     return model

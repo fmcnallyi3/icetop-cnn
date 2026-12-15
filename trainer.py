@@ -38,6 +38,11 @@ ICETOP_CNN_DATA_DIR = os.getenv('ICETOP_CNN_DATA_DIR') or f'/data/user/{os.envir
 def main():
     '''Creates/restores and trains a model based on the settings located in "config"'''
 
+    # Limit thread count
+    if args.limit_cpus:
+        tf.config.threading.set_inter_op_parallelism_threads(args.limit_cpus)
+        tf.config.threading.set_intra_op_parallelism_threads(args.limit_cpus)
+
     # Get datasets
     if args.test: print('Getting datasets...')
     (training_dataset, validation_dataset), input_shapes = get_training_datasets()
@@ -87,6 +92,14 @@ def get_training_datasets():
         if (encoded < 0).any():
             raise ValueError(f'Unexpected composition values: {np.unique(comp_raw)}')
         event_parameters['comp'] = encoded
+
+    # Direction labels, built from the true zenith and azimuth
+    if any(p in args.predict for p in ('zenith', 'azimuth', 'x_dir', 'y_dir', 'z_dir', 'y_over_x')):
+        event_parameters['zenith'] = event_parameters['dir'][:, 0]
+        event_parameters['azimuth'] = event_parameters['dir'][:, 1]
+        event_parameters['x_dir'] = (np.sin(event_parameters['zenith']) * np.cos(event_parameters['azimuth']) + 1) * 0.5
+        event_parameters['y_dir'] = (np.sin(event_parameters['zenith']) * np.sin(event_parameters['azimuth']) + 1) * 0.5
+        event_parameters['z_dir'] = (np.cos(event_parameters['zenith']) + 1) * 0.5
 
     # Get number of events from an arbitrary key
     num_events = event_parameters['file_info'].shape[0]
@@ -441,7 +454,7 @@ if __name__ == '__main__':
         help='Desired model architecture')
     p.add_argument(
         '-p', '--predict', nargs='+', type=str,
-        choices=['comp', 'energy'],
+        choices=['comp', 'energy', 'zenith', 'azimuth', 'y_over_x', 'x_dir', 'y_dir', 'z_dir'],
         required=True,
         help='A list of one or more desired model outputs')
     p.add_argument(
@@ -453,6 +466,10 @@ if __name__ == '__main__':
     p.add_argument(
         '-d', '--dataset', '--simdata', dest='simdata', default='simdata',
         help='Dataset name under $ICETOP_CNN_DATA_DIR/simdata, or a full path')
+    p.add_argument(
+        '--limit-cpus', type=int,
+        default=0,
+        help='Maximum number of CPUs that the training process is allowed to use')
     g = p.add_mutually_exclusive_group()
     g.add_argument(
         '-o', '--overwrite', action='store_true',

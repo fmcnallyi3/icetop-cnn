@@ -39,6 +39,16 @@ def request_gb(n_events):
     return peak_gb, max(8, int((peak_gb + 3.99) // 4 * 4))
 
 
+def _extra_env(args):
+    '''Returns extra NAME='value' pairs from -Xe, each with a leading space.'''
+    out = ''
+    for name, value in args.trainer_set_env:
+        if '"' in name or "'" in name:
+            raise RuntimeError(f'Invalid environment variable name "{name}"')
+        out += f" {name}='{value}'"
+    return out
+
+
 def main(args):
     '''Submission script for training models on the cluster'''
 
@@ -66,7 +76,7 @@ def main(args):
             f'{sys.executable} {os.path.join(ICETOP_CNN_DIR, "trainer.py")} '
             f'-c {args.composition} -p {" ".join(args.predict)} -e {args.epochs} '
             f'{("-r", "-o")[new_model]} -t -n {args.model_name} -m {args.model_design} '
-            f'-d {args.simdata}{seed_arg}'
+            f'-d {args.simdata}{seed_arg} --limit-cpus {args.limit_cpus}'
         )
         print('Starting training...')
         return os.system(command)
@@ -77,7 +87,7 @@ def main(args):
     lines = [
         f'executable = {os.path.join(ICETOP_CNN_DIR, "trainer.py")}',
         f'arguments = "{" ".join(sys.argv[1:])}"',
-        f'environment = "PATH=/usr/bin:/bin ICETOP_CNN_DIR={ICETOP_CNN_DIR} ICETOP_CNN_DATA_DIR={ICETOP_CNN_DATA_DIR} ICETOP_CNN_SCRATCH_DIR={ICETOP_CNN_SCRATCH_DIR} TF_FORCE_GPU_ALLOW_GROWTH=true SLOT_GB={_slots}"',
+        f'environment = "PATH=/usr/bin:/bin ICETOP_CNN_DIR={ICETOP_CNN_DIR} ICETOP_CNN_DATA_DIR={ICETOP_CNN_DATA_DIR} ICETOP_CNN_SCRATCH_DIR={ICETOP_CNN_SCRATCH_DIR} TF_FORCE_GPU_ALLOW_GROWTH=true SLOT_GB={_slots}{_extra_env(args)}"',
         f'transfer_input_files = assessment.py,config.py,loss_grapher.py,model.py,utils.py,architectures/{args.model_design}.py',
         '',
 
@@ -102,6 +112,8 @@ def main(args):
         'queue',
         ''
     ]
+    if args.limit_cpus:
+        lines.insert(lines.index('request_gpus = 1'), f'request_cpus = {args.limit_cpus}')
 
     submission_filepath = os.path.join(ICETOP_CNN_DIR, 'condor', 'submissions', f'{args.model_name}.sub')
     with open(submission_filepath, 'w') as f:
@@ -183,7 +195,7 @@ if __name__ == '__main__':
         help='Desired model architecture')
     p.add_argument(
         '-p', '--predict', nargs='+', type=str,
-        choices=['comp', 'energy'],
+        choices=['comp', 'energy', 'zenith', 'azimuth', 'y_over_x', 'x_dir', 'y_dir', 'z_dir'],
         required=True,
         help='A list of one or more desired model outputs')
     p.add_argument(
@@ -205,6 +217,15 @@ if __name__ == '__main__':
     g.add_argument(
         '-r', '--restore', action='store_true',
         help='Attempt to restore and continue training a model if it exists. Can not be used with overwrite')
+    p.add_argument(
+        '--limit-cpus', type=int,
+        default=0,
+        help='Maximum number of CPUs that the training process is allowed to use')
+    p.add_argument(
+        '-Xe', '--trainer-set-env', nargs=2, action='append', type=str,
+        dest='trainer_set_env', default=[],
+        metavar=('NAME', 'VALUE'),
+        help='Set an environment variable on the trainer')
     args = p.parse_args()
     
     '''
@@ -233,6 +254,15 @@ if __name__ == '__main__':
     argv = sys.argv[1:]
     for flag in ('-d', '--dataset', '--simdata'):
         argv = _strip(argv, flag)
+    # Drop -Xe pairs before forwarding argv to trainer.py
+    clean, i = [], 0
+    while i < len(argv):
+        if argv[i] in ('-Xe', '--trainer-set-env'):
+            i += 3
+        else:
+            clean.append(argv[i])
+            i += 1
+    argv = clean
     sys.argv[1:] = argv + ['--simdata', args.simdata]
 
     assert os.path.exists(args.simdata), f'Simdata folder not found: {args.simdata}'
